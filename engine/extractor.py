@@ -1383,6 +1383,10 @@ class PlansetExtractor:
         # --- Step 3: Extract roof plan (PV-3) — same HARD-fail policy ---
         pv3_page = self._find_page_by_label(pdf_path, "PV-3")
         electrical_data["pv3_text"] = self._page_text(pdf_path, pv3_page) if pv3_page is not None else ""
+        # PV-2 text (site / one-line location sheet) — carries the per-unit mount leaders used by the
+        # detector/H-frame rules ('(N) TESLA POWERWALL 3 ... (H-FRAME)', 'INTERIOR') (user, 2026-12-03).
+        pv2_page = self._find_page_by_label(pdf_path, "PV-2")
+        electrical_data["pv2_text"] = self._page_text(pdf_path, pv2_page) if pv2_page is not None else ""
         if pv3_page is None:
             warnings.append("page selection failed: PV-3 — could not confidently identify the "
                             "roof-plan sheet; PV-3 array data NOT extracted (no fallback page).")

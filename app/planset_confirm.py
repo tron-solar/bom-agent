@@ -137,7 +137,11 @@ def _convention_match(filename: str, first: str, last: str, all_tokens: list[str
     if not cust or not last_n:
         return False
     given = cust[:-1] or [_norm(first)]
-    ftoks = [t for t in name_part.split() if t not in _NAME_NOISE]
+    # Drop purely-numeric project-suffix tokens from the FILENAME the same way _name_tokens() does for
+    # the customer title, so a second-project file 'Byron Hodge 2 REVC' / 'Jennifer Reif 2 REVB' still
+    # matches 'Byron Hodge' / 'Jennifer Reif #2' instead of reading the trailing '2' as the surname
+    # (user: Byron Hodge #874723, Jennifer Reif #2 #1003077).
+    ftoks = [t for t in name_part.split() if t not in _NAME_NOISE and not t.isdigit()]
     if len(ftoks) < 2:
         return False
 
