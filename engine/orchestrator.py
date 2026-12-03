@@ -180,6 +180,13 @@ def _build_blocks(planset, project: dict):
         csr = [int(a) for a in (elec.get("csr_breakers") or []) if a]
         _run_block("tesla_gateway_breakers", flags, elec_rows,           # BR 98-110 / CSR 112-114
                    lambda: re_eng.tesla_gateway_breakers(buskit, csr, battery_pw3_count=pw3_count))
+        # NSI IT-3/0 supply-side lugs (Electrical row 27, qty 3) when a Tesla Energy Gateway is installed
+        # with NO CSR main breaker (user Q5, 2026-12-03). A CSR main makes the lugs unnecessary.
+        if not any(elec_rows.get(r) for r in (112, 113, 114)) and not elec_rows.get(27):
+            elec_rows[27] = 3
+            flags.append({"level": "NOTE", "item": "nsi_lugs_teg_no_csr",
+                          "msg": "Tesla Energy Gateway with no CSR breaker: +3 NSI IT-3/0 supply-side "
+                                 "lugs (Electrical row 27)."})
 
     # PW3 landing breaker (unconditional; decides its own applicability): a NON-FUSED AC disconnect
     # with PW3 present needs one 60A/2P (BR260, Electrical row 106) per PW3 to land on — same row/SKU
@@ -215,12 +222,19 @@ def _build_blocks(planset, project: dict):
         _run_block("pv_poi_breaker", flags, elec_rows,
                    lambda: ee.poi_breaker(_amp, _mfr, 1, "PV-only POI breaker"), elec_special)
 
-    # GROUND BAR for N&G separation when a NEW METER/MAIN is installed (user, Gordon #973198): row 22,
-    # in addition to the per-gateway ground bar.
-    if ee.new_meter_main(elec.get("meter_pn"), _ol):
+    # GROUND BAR for N&G separation when a NEW METER/MAIN is installed (user, Gordon #973198): row 22 —
+    # ONLY when there is NO Tesla Energy Gateway. With a gateway, the per-gateway ground bar already owns
+    # row 22; adding the meter/main one double-counted it (user, Mary Jones #1005673: 2 ground bars where
+    # only the gateway rule should fire).
+    if not gateway_count and ee.new_meter_main(elec.get("meter_pn"), _ol):
         _run_block("ground_bar_meter_main", flags, elec_rows,
                    lambda: ({22: 1}, [{"level": "NOTE", "item": "ground_bar_meter_main",
-                                       "detail": "New meter/main: +1 ground bar (row 22) for N&G separation."}]))
+                                       "detail": "New meter/main (no gateway): +1 ground bar (row 22) for N&G separation."}]))
+
+    # Detectors (rows 153-155) + battery H-frame pad (row 156), driven by the Master Note (user Q1,
+    # 2026-12-03). Keyword heuristics on the note text — flagged for reviewer verification.
+    _run_block("detectors_and_pads", flags, elec_rows,
+               lambda: ee.detectors_and_pads(_mn, elec.get("pv2_text") or "", battery_count))
 
     # NEW 100A BACKED-UP LOADS PANEL -> row 74 (user, Calhoon #848183)
     _run_block("backed_up_loads_panel", flags, elec_rows, lambda: ee.backed_up_loads_panel(_ol, _mn))

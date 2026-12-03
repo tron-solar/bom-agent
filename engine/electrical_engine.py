@@ -85,7 +85,7 @@ def ac_disconnects(disconnects):
     """
     disconnects: list of dicts, one per AC disconnect drawn on the one-line:
         {"amp": 60, "fused": True|False, "fuse_amp": 60 (only if fused)}
-    Returns ({row: qty}, flags). Hubs = 2 per disconnect, bucketed by SIZE across fused+non-fused:
+    Returns ({row: qty}, flags). Hubs = 1 per disconnect, bucketed by SIZE across fused+non-fused:
         B075(13) = 30A+60A discos, B125(14) = 100A, B200(15) = 200A.
     Fuses: 2 per FUSED disconnect, keyed off the FUSE rating (not the disco rating).
     """
@@ -126,12 +126,14 @@ def ac_disconnects(disconnects):
             else:
                 fuse_rows[f_row] = fuse_rows.get(f_row, 0) + 2
 
+    # B-hubs = ONE per disconnect of the matching size (user Q5, 2026-12-03: changed from 2x to 1x — the
+    # B075/B125/B200 HUB formula now equals the number of respective disconnects, not twice it).
     if bucket["075"]:
-        rows[13] = 2 * bucket["075"]
+        rows[13] = bucket["075"]
     if bucket["125"]:
-        rows[14] = 2 * bucket["125"]
+        rows[14] = bucket["125"]
     if bucket["200"]:
-        rows[15] = 2 * bucket["200"]
+        rows[15] = bucket["200"]
 
     rows.update(fuse_rows)
     return rows, flags
@@ -212,6 +214,56 @@ def supply_side_taps(one_line_text):
     if re.search(r"IT[\-\s]?250", t):
         rows[28] = 3
     return rows, []
+
+
+# ---------- Detectors (rows 153-155) + battery H-frame pad (row 156) ----------
+
+def detectors_and_pads(note_text="", pv2_text="", battery_count=0):
+    """Life-safety detectors + battery H-frame pad (user Q1, 2026-12-03, refined):
+      - row 153 heat detector, qty 1: batteries mounted INSIDE — the PW3 leader text on PV-2 carries
+        'interior' or 'internal' near the unit (any manufacturer).
+      - row 155 smoke+CO detector, qty 1: the Master Note design/installation notes mention smoke OR CO
+        (AHJ-driven). Row 154 is NOT used and must never auto-populate.
+      - row 156 L2424-3 HunkLite pad, qty = battery count: batteries mounted to an H-FRAME, called out on
+        PV-2 (e.g. '(N) TESLA POWERWALL 3 EXPANSION ... (H-FRAME)').
+    Returns ({row: qty}, flags)."""
+    nt = str(note_text or "").upper()
+    pv = str(pv2_text or "").upper()
+    bc = int(battery_count or 0)
+    rows: dict[int, int] = {}
+    flags: list = []
+
+    def _has(tokens, *txts):
+        return any(tok in x for x in txts for tok in tokens)
+
+    # Interior mount (heat detector, 153) and H-frame mount (pad, 156) are called out on PV-2 AND should
+    # be corroborated in the Master Note design notes — two sources (user, 2026-12-03). Either source
+    # triggers the line; a single-source hit is flagged for the reviewer.
+    _INT = ("INTERIOR", "INTERNAL")
+    _HF = ("H-FRAME", "H FRAME", "HFRAME")
+    int_pv, int_mn = _has(_INT, pv), _has(_INT, nt)
+    hf_pv, hf_mn = _has(_HF, pv), _has(_HF, nt)
+
+    if bc > 0 and (int_pv or int_mn):
+        rows[153] = 1  # heat detector — interior/internal PW3
+    if "SMOKE" in nt or "CO2" in nt or "CARBON MONOXIDE" in nt or re.search(r"\bC[\./ ]?O\b", nt):
+        rows[155] = 1  # interlinkable smoke + CO2 detector (row 154 is never used)
+    if bc > 0 and (hf_pv or hf_mn):
+        rows[156] = bc  # L2424-3 HunkLite pad, one per battery on the H-frame
+
+    if bc > 0 and int_pv != int_mn:
+        flags.append({"level": "NOTE", "item": "interior_mount_one_source",
+                      "detail": "Interior PW3 mount found on only one of PV-2 / Master Note design notes "
+                                "— heat detector (153) placed; verify the other source."})
+    if bc > 0 and hf_pv != hf_mn:
+        flags.append({"level": "NOTE", "item": "hframe_one_source",
+                      "detail": "H-frame mount found on only one of PV-2 / Master Note design notes — "
+                                "pad (156) placed; verify the other source."})
+    if rows:
+        flags.append({"level": "NOTE", "item": "detectors_and_pads",
+                      "detail": f"Rows {sorted(rows)}: heat (153)/H-frame pad (156) from PV-2 + note, "
+                                f"smoke+CO (155) from the Master Note. Verify."})
+    return rows, flags
 
 
 # ---------- Tesla PW3 / Gateway / Backup switch (rows 51-57) ----------
@@ -402,6 +454,29 @@ def _module_row(key):
         return table[key]
     hits = [(len(k), v) for k, v in table.items() if len(k) >= 8 and k in key]
     return max(hits)[1] if hits else None
+
+
+# RSD rapid-shutdown switch SKUs (Tigo/TS4-style PE69-xxxx, e.g. PE69-3020). These are NOT panels and
+# must never reach the MSP line (user: Dean Durbin #1150869, Dylan Green #1097031, Nathan Lotz #1146234).
+_RSD_SWITCH_RE = re.compile(r"\bPE69-?\d{3,4}\b", re.I)
+
+
+def _looks_like_non_msp(pn) -> str | None:
+    """Return a short class label if `pn` is a KNOWN non-panel part that must never populate the MSP
+    Special Order row (row 79); else None. Guards the recurring extractor leak where an RSD-switch SKU
+    (PE69-3020) or a PV module SKU (ELNSM54M-HC-N-450) was fed into the MSP field and stamped verbatim
+    onto row 79 (user: Dean Durbin #1150869, Nathan Lotz #1146234, Jennifer Reif #1003080,
+    Megan Gibson #1035264, Patricia Stewart #988376). Conservative: only classes we can positively
+    identify (a template PV module, or an RSD switch) are rejected — a genuinely unknown NEW panel SKU
+    still routes to Special Order MSP as before."""
+    s = str(pn or "").strip()
+    if not s:
+        return None
+    if _module_row(_norm_module_sku(s)) is not None or _norm_module_sku(s).startswith("ELNSM"):
+        return "PV module"
+    if _RSD_SWITCH_RE.search(s):
+        return "RSD rapid-shutdown switch"
+    return None
 
 
 def module_note_crosscheck(module_pn, note_text):
@@ -608,6 +683,15 @@ def main_service_panel(new_msp_drawn, msp_pn=None):
     row = norm_table.get(key)
     if row is None:
         pn = str(msp_pn).strip()
+        nonmsp = _looks_like_non_msp(pn)
+        if nonmsp:
+            # extractor fed a non-panel SKU into the MSP field — never stamp it onto Special Order MSP
+            flags.append({"level": "HARD", "item": "msp_pn_not_a_panel",
+                          "detail": f"MSP field read as {pn!r}, which is a {nonmsp}, not a service panel. "
+                                    f"NOT placed on Special Order MSP row {_MSP_SPECIAL_ORDER_ROW}. The MSP "
+                                    f"read is wrong — confirm whether a NEW MSP is actually specified and, "
+                                    f"if so, transcribe its exact panel SKU."})
+            return rows, flags, special_order
         rows[_MSP_SPECIAL_ORDER_ROW] = 1
         special_order[_MSP_SPECIAL_ORDER_ROW] = f"Special Order MSP: {pn}"
         flags.append({"level": "HARD", "item": "msp_pn_unmapped",
@@ -720,7 +804,11 @@ def _mfr_in(t: str):
     t = (t or "").upper()
     if "MILBANK" in t and ("METER/MAIN" in t or "METER MAIN" in t or "U6281" in t or "U5168" in t):
         return "eaton"
-    if "HOMELINE" in t or "SQUARE D" in t or "SQ-D" in t or "SQ D" in t or re.search(r"\bHOM\d", t):
+    # "homeline" ONLY on an explicit Homeline signal — a bare "SQUARE D" is NOT enough, because Square D
+    # also makes QO panels that take QO breakers, not Homeline (user, Patricia Stewart #988376: a Square D
+    # QO panel was mis-read as Homeline -> HOM260; a QO/unknown panel must fall through to the highlighted
+    # row 115 for the reviewer to confirm the SKU, per the 2026-12-03 breaker rule).
+    if "HOMELINE" in t or re.search(r"\bHOM\d", t):
         return "homeline"
     if "EATON" in t or "CUTLER" in t or re.search(r"\bBR\d{3}", t) or re.search(r"\bBR\d{2}\d*B\d", t):
         return "eaton"
