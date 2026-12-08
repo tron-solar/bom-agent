@@ -239,9 +239,25 @@ def detectors_and_pads(note_text="", pv2_text="", battery_count=0):
     # Interior mount (heat detector, 153) and H-frame mount (pad, 156) are called out on PV-2 AND should
     # be corroborated in the Master Note design notes — two sources (user, 2026-12-03). Either source
     # triggers the line; a single-source hit is flagged for the reviewer.
-    _INT = ("INTERIOR", "INTERNAL")
+    # The interior/internal signal must describe the BATTERY, not float free in the blob. Scope each
+    # INTERIOR/INTERNAL hit to a local window: it counts only when a battery/ESS token sits in that
+    # window AND no conduit/label/raceway boilerplate does. Without this, generic notes like
+    # "CONDUIT MOUNTED INTERNALLY THROUGH ATTIC" or "LABEL LOCATION: INTERIOR AND EXTERIOR PV CONDUIT"
+    # false-fire the heat detector (Cherrel Beck, Lindsey Zike — exterior PW3 — 2026-12-08).
+    _INT_RE = re.compile(r"INTER(?:IOR|NAL)")
+    _BATT_CTX_RE = re.compile(r"\b(?:POWERWALL|PW-?3|IQ ?BATTERY|IQBATTERY|IQ ?10|BATTER(?:Y|IES)|ESS|BACKUP)\b")
+    _NON_BATT_CTX_RE = re.compile(r"\b(?:CONDUIT|RACEWAY|LABEL|WIRE|CABLE|ATTIC|PENETRATION|PULL ?BOX|BUS ?-?KIT|CIRCUIT)\b")
+
+    def _interior_battery(text, window=60):
+        s = str(text or "").upper()
+        for m in _INT_RE.finditer(s):
+            w = s[max(0, m.start() - window):m.end() + window]
+            if _BATT_CTX_RE.search(w) and not _NON_BATT_CTX_RE.search(w):
+                return True
+        return False
+
     _HF = ("H-FRAME", "H FRAME", "HFRAME")
-    int_pv, int_mn = _has(_INT, pv), _has(_INT, nt)
+    int_pv, int_mn = _interior_battery(pv), _interior_battery(nt)
     hf_pv, hf_mn = _has(_HF, pv), _has(_HF, nt)
 
     if bc > 0 and (int_pv or int_mn):

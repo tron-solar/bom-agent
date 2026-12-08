@@ -236,6 +236,32 @@ def _build_blocks(planset, project: dict):
     _run_block("detectors_and_pads", flags, elec_rows,
                lambda: ee.detectors_and_pads(_mn, elec.get("pv2_text") or "", battery_count))
 
+    # Enphase IQ8 micro + IQ-battery block (Solar 11-18, Electrical 33-49), driven by the PV-5 text-layer
+    # read in extractor._extract_enphase (user, 2026-12-08). Fires only when micros are actually read.
+    # Returns BOTH solar and electrical rows, so it's merged directly (not via single-dict _run_block).
+    _enph = elec.get("enphase") or {}
+    if _enph.get("micro_qty"):
+        try:
+            _e_solar, _e_elec, _e_flags = re_eng.enphase_block(
+                micro_sku=_enph.get("micro_sku") or "",
+                micro_qty=int(_enph.get("micro_qty") or 0),
+                num_modules=int(planset.module_quantity or 0),
+                num_arrays=len(getattr(planset, "arrays", None) or []),
+                num_branches=int(_enph.get("num_branches") or 0),
+                combiner_sku=_enph.get("combiner") or "",
+                battery_sku=_enph.get("battery_sku") or "",
+                battery_qty=int(_enph.get("battery_qty") or 0),
+                pva_rsd_amps=(_enph["pva_rsd"][0] if _enph.get("pva_rsd") else 60),
+                combiner_breakers=_enph.get("batt_breakers") or [],
+                poi_breaker=_enph.get("poi"))
+            bom_writer.merge_block(solar_rows, _e_solar or {})
+            bom_writer.merge_block(elec_rows, _e_elec or {})
+            flags.extend(_e_flags or [])
+        except Exception as e:  # noqa: BLE001 — any block failure must surface as a HARD flag
+            flags.append({"level": "HARD", "item": "block_failed:enphase_block",
+                          "msg": f"Enphase block failed ({type(e).__name__}: {e}). Build Solar 11-18 / "
+                                 f"Electrical 33-49 by hand and report the error."})
+
     # NEW 100A BACKED-UP LOADS PANEL -> row 74 (user, Calhoon #848183)
     _run_block("backed_up_loads_panel", flags, elec_rows, lambda: ee.backed_up_loads_panel(_ol, _mn))
 
@@ -639,7 +665,10 @@ def _missing_input_flags(planset) -> list[dict]:
         str(getattr(planset, "module_model", "") or "").upper() or bool(getattr(planset, "has_enphase", False))
     elec = getattr(planset, "electrical", None) or {}
     has_homeline = "HOM" in str(elec.get("msp_pn") or "").upper() or "HOMELINE" in str(elec).upper()
-    relevant = {"micro_accessories": has_micros, "homeline_msp_breaker": has_homeline}
+    # micro_accessories is now wired (racking_engine.enphase_block) off the PV-5 text-layer read. Only
+    # flag it when micros are indicated but that read came back empty (nothing to drive the block).
+    micros_read = bool((elec.get("enphase") or {}).get("micro_qty"))
+    relevant = {"micro_accessories": has_micros and not micros_read, "homeline_msp_breaker": has_homeline}
     return [{"level": "NOTE", "item": f"extractor_missing:{item}",
              "msg": f"Not auto-populated — the v2 extractor's PlansetData does not surface {what}. "
                     f"Human must add this line; or enrich extractor.PlansetData with this field."}

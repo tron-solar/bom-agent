@@ -1293,6 +1293,143 @@ class PlansetExtractor:
                                       if R_BUSKIT < dist(c, buskit_lbl) <= R_CSR})
         return out
 
+    def _extract_enphase(self, pdf_path: str, page_index: Optional[int]) -> dict:
+        """Deterministic Enphase IQ8 micro + IQ-battery read from the PV-5 TEXT LAYER (vector text +
+        coordinates) — feeds racking_engine.enphase_block in the orchestrator. No Vision, no resolution
+        limit. All keys always present; values are None / [] / 0 when the text layer can't supply them.
+
+        Reads (user, 2026-12-08):
+          micro_sku/micro_qty  : '(NN) ENPHASE IQ8HC-...' / '(NN) ENPHASE IQ8PLUS-...' on PV-1/PV-5.
+          battery_sku/qty      : '(NN) ... IQBATTERY-10C-...'.
+          combiner             : 'ENPHASE IQ COMBINER <nC>' -> '6C' / '5C' / '5'.
+          num_branches         : highest 'BRANCH #k' on PV-5 (min 1, max 5 by design).
+          pva_rsd              : (amp, poles) of the breaker labeled 'PVA/RSD' (factory 60A; else BR).
+          batt_breakers        : [(amp, poles)] of breakers labeled 'BATT' (one per battery) -> BR.
+          poi                  : (amp, poles) of the 'PCS INTERCONNECTION' main-panel breaker -> BR,
+                                 disambiguated from the (E) service main by amperage (!= service rating).
+          service_main_amps    : the (E) main-panel / service rating; used only to exclude it from poi.
+        Breaker tokens carrying an '(E)' existing-equipment marker are excluded (the BOM lists NEW
+        parts only), reusing the same marker logic as the bus-kit reader.
+        """
+        out = {"micro_sku": None, "micro_qty": 0, "battery_sku": None, "battery_qty": 0,
+               "combiner": None, "num_branches": 0, "pva_rsd": None, "batt_breakers": [],
+               "poi": None, "service_main_amps": None, "flags": []}
+        if page_index is None:
+            return out
+        try:
+            doc = fitz.open(pdf_path)
+            page = doc[page_index]
+            words = page.get_text("words")     # (x0, y0, x1, y1, word, ...)
+            full = page.get_text() or ""
+            doc.close()
+        except Exception:  # noqa: BLE001
+            return out
+
+        up = full.upper()
+
+        # ---- text-layer reads ----
+        m = re.search(r"\((\d+)\)\s*ENPHASE[:\s]+(IQ8\S+)", up)
+        if m:
+            out["micro_qty"] = int(m.group(1))
+            out["micro_sku"] = m.group(2).rstrip(".,")
+        b = re.search(r"\((\d+)\)\s*ENPHASE[:\s]+?(IQBATTERY-\S+)", up)
+        if b:
+            out["battery_qty"] = int(b.group(1))
+            out["battery_sku"] = b.group(2).rstrip(".,")
+        c = re.search(r"ENPHASE\s+IQ\s*COMBINER\s*([0-9]+C|[0-9]+)\b", up)
+        if c:
+            out["combiner"] = c.group(1)
+        br = [int(x) for x in re.findall(r"BRANCH\s*#?\s*(\d+)", up)]
+        if br:
+            out["num_branches"] = max(br)
+        sm = re.search(r"MAIN\s+(?:SERVICE\s+PANEL|BREAKER)[^0-9]{0,40}?(\d{2,3})\s*A", up)
+        if sm:
+            out["service_main_amps"] = int(sm.group(1))
+
+        # ---- coordinate reads (breaker rating <-> adjacent label) ----
+        def ctr(x0, y0, x1, y1):
+            return ((x0 + x1) / 2.0, (y0 + y1) / 2.0)
+
+        def dist(a, b):
+            return ((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2) ** 0.5
+
+        existing_marks = [(x0, y0, x1, y1) for x0, y0, x1, y1, w, *_ in words
+                          if w.strip().upper().startswith("(E)") or w.strip().upper() == "E)"]
+
+        def is_existing(bx0, by0, bx1, by1, w):
+            if w.strip().upper().startswith("(E)"):
+                return True
+            bcx, bcy = (bx0 + bx1) / 2.0, (by0 + by1) / 2.0
+            for ex0, ey0, ex1, ey1 in existing_marks:
+                ecx, ecy = (ex0 + ex1) / 2.0, (ey0 + ey1) / 2.0
+                if (abs(ecy - bcy) <= 6 and -5 <= bx0 - ex1 <= 45) or \
+                   (abs(ecx - bcx) <= 6 and -5 <= by0 - ey1 <= 45):
+                    return True
+            return False
+
+        rated = []  # (amp, poles, center) — NEW (non-(E)) poled breaker tokens
+        for x0, y0, x1, y1, w, *_ in words:
+            if is_existing(x0, y0, x1, y1, w):
+                continue
+            mm = re.fullmatch(r"(\d{2,3})A/(\d)P", w.upper())
+            if mm:
+                rated.append((int(mm.group(1)), int(mm.group(2)), ctr(x0, y0, x1, y1)))
+
+        toks = [(w[4].upper(), ctr(*w[:4])) for w in words]
+
+        def nearest_rated(center, rad, amp_ne=None):
+            best, bd = None, rad
+            for amp, poles, cc in rated:
+                d = dist(cc, center)
+                if d <= bd and (amp_ne is None or amp != amp_ne):
+                    bd, best = d, (amp, poles)
+            return best
+
+        def near_tok(center, substrs, rad):
+            return any(any(s in tx for s in substrs) and dist(tc, center) <= rad for tx, tc in toks)
+
+        # PVA/RSD breaker (factory 60A; any other size -> BR)
+        for tx, tc in toks:
+            if tx in ("PVA/RSD", "PVA", "RSD"):
+                r = nearest_rated(tc, 40)
+                if r:
+                    out["pva_rsd"] = r
+                    break
+
+        # Battery breakers: a 'BATT' label that is a breaker (a rated token within reach) and NOT a
+        # 'BATT CT' current-transformer label (those have no breaker rating beside them).
+        for tx, tc in toks:
+            if tx == "BATT" and not near_tok(tc, ("CT",), 20):
+                r = nearest_rated(tc, 30)
+                if r:
+                    out["batt_breakers"].append(r)
+
+        # POI / main-panel interconnection: the breaker tied to the 'PCS INTERCONNECTION' leader,
+        # excluding the (E) service main (which carries the service rating amperage).
+        for tx, tc in toks:
+            if tx == "PCS" and near_tok(tc, ("INTERCONNECTION",), 40):
+                r = nearest_rated(tc, 75, amp_ne=out["service_main_amps"])
+                if r:
+                    out["poi"] = r
+                    break
+
+        # ---- confidence flags ----
+        if out["micro_qty"] and not out["num_branches"]:
+            out["flags"].append({"level": "HARD", "item": "enphase_branches_unread",
+                                 "msg": "Enphase micros present but no 'BRANCH #k' on PV-5 — the branch "
+                                        "count (drives Engage cabling + branch breakers) is unread."})
+        if out["battery_qty"] and out["batt_breakers"] and \
+                len(out["batt_breakers"]) != out["battery_qty"]:
+            out["flags"].append({"level": "NOTE", "item": "enphase_batt_breaker_count",
+                                 "msg": f"Read {len(out['batt_breakers'])} BATT breaker(s) but "
+                                        f"{out['battery_qty']} batter(ies) on PV-5 — verify."})
+        if out["micro_qty"] and out["poi"]:
+            out["flags"].append({"level": "NOTE", "item": "enphase_poi_breaker",
+                                 "msg": f"PCS-interconnection breaker read as {out['poi'][0]}A/"
+                                        f"{out['poi'][1]}P from the leader on PV-5 — verify size + that "
+                                        f"it maps to a BR (Eaton) row for the actual panel."})
+        return out
+
     async def extract(self, pdf_path: str, coperniq_project: Optional[dict] = None,
                       master_note_form: Optional[dict] = None) -> PlansetData:
         """
@@ -1459,6 +1596,11 @@ class PlansetExtractor:
         # detector/H-frame rules ('(N) TESLA POWERWALL 3 ... (H-FRAME)', 'INTERIOR') (user, 2026-12-03).
         pv2_page = self._find_page_by_label(pdf_path, "PV-2")
         electrical_data["pv2_text"] = self._page_text(pdf_path, pv2_page) if pv2_page is not None else ""
+
+        # Enphase IQ8 micro + IQ-battery deterministic read from the PV-5 text layer (user, 2026-12-08).
+        # Feeds racking_engine.enphase_block in the orchestrator (Solar 11-18, Electrical 33-49).
+        electrical_data["enphase"] = self._extract_enphase(pdf_path, pv5_page)
+        extraction_flags.extend(electrical_data["enphase"].get("flags") or [])
         if pv3_page is None:
             warnings.append("page selection failed: PV-3 — could not confidently identify the "
                             "roof-plan sheet; PV-3 array data NOT extracted (no fallback page).")

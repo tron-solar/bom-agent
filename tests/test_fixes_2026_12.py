@@ -140,3 +140,37 @@ def test_no_detectors_when_silent():
     rows, _ = ee.detectors_and_pads(note_text="standard rooftop PV", pv2_text="exterior wall mount",
                                     battery_count=1)
     assert rows == {}
+
+
+# ---- Fix: heat-detector false-fire scoping (Cherrel Beck, Lindsey Zike 2026-12-08) ----
+# "interior/internal" must describe the battery, not conduit/label boilerplate in the master note.
+def test_no_heat_detector_from_conduit_internal_note():
+    # Cherrel Beck: "CONDUIT WILL BE MOUNTED INTERNALLY THROUGH ATTIC SPACE WHERE STRUCTURALLY FEASIBLE"
+    note = "CONDUIT WILL BE MOUNTED INTERNALLY THROUGH ATTIC SPACE WHERE STRUCTURALLY FEASIBLE"
+    rows, _ = ee.detectors_and_pads(note_text=note, pv2_text="(N) TESLA POWERWALL 3", battery_count=2)
+    assert 153 not in rows
+
+
+def test_no_heat_detector_from_label_location_note():
+    # Cherrel Beck + Lindsey Zike: "LABEL LOCATION: INTERIOR AND EXTERIOR PV CONDUIT EVERY 10 FT..."
+    note = ("POWER SOURCE LABEL LOCATION: INTERIOR AND EXTERIOR PV CONDUIT EVERY 10 FT, AT EACH TURN, "
+            "ABOVE AND BELOW PENETRATIONS, ON EVERY JB/PULL BOX CONTAINING PV CIRCUITS.")
+    rows, _ = ee.detectors_and_pads(note_text=note, pv2_text="(N) TESLA POWERWALL 3", battery_count=1)
+    assert 153 not in rows
+
+
+def test_heat_detector_still_fires_on_genuine_interior_battery():
+    # Both boilerplate notes present, but a genuine interior battery leader on PV-2 must still fire.
+    note = ("LABEL LOCATION: INTERIOR AND EXTERIOR PV CONDUIT. CONDUIT MOUNTED INTERNALLY THROUGH ATTIC. "
+            "DESIGN NOTES: BATTERIES LOCATED INTERIOR IN GARAGE.")
+    rows, _ = ee.detectors_and_pads(note_text=note,
+                                    pv2_text="(N) TESLA POWERWALL 3 - INTERIOR GARAGE WALL MOUNT",
+                                    battery_count=2)
+    assert rows.get(153) == 1
+
+
+def test_interior_access_panel_does_not_fire():
+    # "ACCESS" must not trip the ESS token; an interior rapid-shutdown note isn't a battery mount.
+    rows, _ = ee.detectors_and_pads(note_text="RAPID SHUTDOWN ACCESS PANEL LOCATED INTERIOR NEAR MSP",
+                                    pv2_text="", battery_count=1)
+    assert 153 not in rows

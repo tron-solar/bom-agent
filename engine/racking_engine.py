@@ -1009,6 +1009,120 @@ def microinverter_electrical_block(num_micros, num_branch_circuits,
 
 
 # ====================================================================
+# ENPHASE IQ8 MICRO + IQ-10C BATTERY BOM BLOCK (user Q1-Q5, 2026-12-08)
+# Solar rows 11-18, Electrical rows 33-49 + BR breaker rows.
+# ====================================================================
+
+def enphase_micro_row(micro_sku):
+    """Micro SKU -> Solar BOM row: IQ8HC+DOM -> 11, IQ8PLUS -> 12, IQ8HC (non-DOM) -> 13. Only two micro
+    families are used (IQ8HC, IQ8PLUS); SKU + qty are listed with equipment on PV-1."""
+    s = str(micro_sku or "").upper()
+    if "IQ8PLUS" in s or "IQ8-PLUS" in s:
+        return 12
+    if "IQ8HC" in s:
+        return 11 if "DOM" in s else 13
+    return None
+
+
+def enphase_combiner_row(combiner_sku):
+    """IQ Combiner SKU -> Electrical row: 6C -> 44, 5C -> 35, plain 5 -> 33. SKU is on PV-5 and the BOM
+    table."""
+    import re as _re
+    s = str(combiner_sku or "").upper().replace(" ", "")
+    if "AM1-240-6C" in s or _re.search(r"\b6C\b", s):
+        return 44
+    if "AM1-240-5C" in s or _re.search(r"\b5C\b", s):
+        return 35
+    if _re.search(r"AM1-240-5\b", s) or "-5-HDK" in s:
+        return 33
+    return None
+
+
+def enphase_block(micro_sku="", micro_qty=0, num_modules=0, num_arrays=0, num_branches=0,
+                  combiner_sku="", battery_sku="", battery_qty=0,
+                  pva_rsd_amps=60, combiner_breakers=None, poi_breaker=None):
+    """Enphase IQ8 micro + IQ-10C battery BOM block. Returns (solar_rows, elec_rows, flags).
+
+    Rules (user 2026-12-08):
+      Micro (Solar 11-13): qty from PV-1 equipment list, row by enphase_micro_row().
+      Engage cabling (Solar 14-18): 14 Q-12-20-200 trunk = modules+strings+arrays; 15 terminators =
+        branches*2+1; 16 seals = terminators; 17 female conns = branches; 18 male conn skipped.
+      Combiner (Elec 33/35/44): row by enphase_combiner_row(), qty 1. For a 10C battery system, NEVER a
+        cell kit (34) or standalone Envoy (36).
+      Battery 10C (Elec 43) qty = count, + 1 meter collar (45) + 1 control cable (47); NEVER a controller
+        (41), hold-down (48) or CT clamp (49).
+      Branch breakers: <=4 -> BR220 (row 102) = branches; ==5 -> BR220 = 3 + BQ220240 (row 111) = 1.
+      PVA/RSD breaker: 60A is factory (skipped); any other size -> correctly-sized BR row.
+      combiner_breakers: other breakers in the 6C on the one-line (battery, etc.) -> BR rows by size.
+      poi_breaker: interconnection breaker in the MAIN panel (size from PV-5) -> BR row.
+    """
+    solar: dict = {}
+    elec: dict = {}
+    flags: list = []
+
+    if micro_qty:
+        mrow = enphase_micro_row(micro_sku)
+        if mrow:
+            solar[mrow] = int(micro_qty)
+        else:
+            flags.append({"level": "HARD", "item": "enphase_micro_unmapped",
+                          "msg": f"Micro SKU {micro_sku!r} is neither IQ8HC nor IQ8PLUS — add manually."})
+
+        b = max(0, int(num_branches))
+        term = b * 2 + 1
+        solar[14] = int(num_modules) + b + int(num_arrays)   # Q-12-20-200 trunk
+        solar[15] = term                                      # terminators
+        solar[16] = term                                      # seals (= terminators)
+        solar[17] = b                                         # female connectors (= branches)
+        # row 18 (male connector) intentionally skipped
+
+        if b and b <= 4:
+            elec[102] = elec.get(102, 0) + b                  # BR220
+        elif b == 5:
+            elec[102] = elec.get(102, 0) + 3                 # BR220 x3
+            elec[111] = elec.get(111, 0) + 1                 # BQ220240 x1
+        elif b > 5:
+            flags.append({"level": "HARD", "item": "enphase_branches_gt5",
+                          "msg": f"{b} branch circuits — breaker split only defined for <=5. Verify."})
+
+    crow = enphase_combiner_row(combiner_sku)
+    if crow:
+        elec[crow] = 1
+    elif combiner_sku:
+        flags.append({"level": "HARD", "item": "enphase_combiner_unmapped",
+                      "msg": f"IQ Combiner {combiner_sku!r} not mapped (5 / 5C / 6C) — verify."})
+
+    if battery_qty:
+        bs = str(battery_sku or "").upper()
+        if "10C" in bs or "10-C" in bs:
+            elec[43] = int(battery_qty)
+            elec[45] = 1   # one meter collar per Enphase project with a 10C battery
+            elec[47] = 1   # one control cable, always
+        else:
+            flags.append({"level": "HARD", "item": "enphase_battery_unmapped",
+                          "msg": f"Battery {battery_sku!r} is not a 10C — 5P BOS rules are not defined "
+                                 f"yet; add manually."})
+
+    def _add_br(amp, poles=2):
+        row = _BR_ROW_BY_AMP_POLE.get((int(amp), int(poles)))
+        if row is None:
+            flags.append({"level": "HARD", "item": "enphase_breaker_unmapped",
+                          "msg": f"Enphase breaker {amp}A/{poles}P has no BR row (98-110) — verify."})
+            return
+        elec[row] = elec.get(row, 0) + 1
+
+    # PVA/RSD: 60A is factory (skip); any other size -> BR row
+    if pva_rsd_amps and int(pva_rsd_amps) != 60:
+        _add_br(pva_rsd_amps, 2)
+    for amp, poles in (combiner_breakers or []):
+        _add_br(amp, poles)
+    if poi_breaker:
+        _add_br(poi_breaker[0], poi_breaker[1])
+
+    return solar, elec, flags
+
+
+# ====================================================================
 # TESLA ENERGY GATEWAY 3 — BREAKER LOGIC
 # CORRECTED RULE (user, Dare #868257): BR-vs-CSR is decided by BUS-KIT MEMBERSHIP
 # (spatial position in the one-line), NOT by rating. Rating+poles decides the ROW.
