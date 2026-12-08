@@ -104,6 +104,22 @@ class PlansetData:
     jboxes: dict = field(default_factory=dict)
 
 
+def _module_model_from_text(text: str) -> str:
+    """Recover a PV module model from planset text: PV-3 'MODULE TYPE = <model> MODULES', else a
+    PV-9 'MANUFACTURER / MODEL # <model> MODULE' line (skipping the Powerwall MFR/MODEL line). The
+    engine's _module_row does the SKU containment match, so a slightly long capture is fine.
+    Unit-tested (user, Lee Byerly 2026-12-07)."""
+    t = str(text or "")
+    m = re.search(r"MODULE\s+TYPE\s*=\s*(.+?)\s+(?:MONO\s+)?MODULES\b", t, re.I)
+    if m:
+        return " ".join(m.group(1).split())
+    for m in re.finditer(r"MANUFACTURER\s*/\s*MODEL\s*#?\s*(.+?)\s+MODULE\b", t, re.I):
+        cand = " ".join(m.group(1).split())
+        if cand and "POWERWALL" not in cand.upper() and "TESLA" not in cand.upper():
+            return cand
+    return ""
+
+
 class PlansetExtractor:
     """
     Extracts interconnection data from Tron Solar planset PDFs
@@ -201,6 +217,33 @@ class PlansetExtractor:
         and 'PV-3' does not match 'PV-3.1'. (Lookahead: not followed by an optional dot then a digit —
         a sub-sheet '.1' or a trailing digit blocks it; a plain sentence period does not.)"""
         return re.search(re.escape(label) + r"(?!\.?\d)", text or "") is not None
+
+    def _find_cover_page(self, pdf_path: str) -> Optional[int]:
+        """Find the PV-1 cover page by its title-block sheet number, robust to page rotation.
+
+        The first page is sometimes a revision / transmittal letter rather than PV-1 (user, Lee Byerly
+        2026-12-07). Page rotation puts the lower-right title block in a different text-coordinate
+        quadrant, so 'PV-1' is accepted as an EXACT word in ANY corner margin (outer 40% x, outer ~22% y),
+        sized to each page's own word extent. Returns the first matching page index, else None (the
+        caller falls back to page 0)."""
+        doc = fitz.open(pdf_path)
+        try:
+            for i, page in enumerate(doc):
+                words = page.get_text("words")
+                if not words:
+                    continue
+                maxx = max((wd[2] for wd in words), default=1.0) or 1.0
+                maxy = max((wd[3] for wd in words), default=1.0) or 1.0
+                for x0, y0, x1, y1, word, *_ in words:
+                    if word.replace(" ", "").upper() != "PV-1":
+                        continue
+                    in_x = x0 <= 0.40 * maxx or x1 >= 0.60 * maxx
+                    in_y = y0 <= 0.22 * maxy or y1 >= 0.78 * maxy
+                    if in_x and in_y:
+                        return i
+            return None
+        finally:
+            doc.close()
 
     def _find_page_by_label(self, pdf_path: str, label: str) -> Optional[int]:
         """Resolve a sheet label (e.g. 'PV-5') to its page index.
@@ -399,6 +442,16 @@ class PlansetExtractor:
             f"Claude response was not valid JSON and could not be repaired ({first_err}). "
             f"Raw response (first 1000 chars): {(raw or '')[:1000]!r}"
         ) from first_err
+
+    def _module_model_from_plan_text(self, pdf_path: str) -> str:
+        """Module-model fallback from the PV-3 / PV-9 / PV-1 text layer, used when the cover read is
+        empty (user, Lee Byerly 2026-12-07)."""
+        txt = ""
+        for lbl in ("PV-3", "PV-9", "PV-1"):
+            p = self._find_page_by_label(pdf_path, lbl)
+            if p is not None:
+                txt += "\n" + (self._page_text(pdf_path, p) or "")
+        return _module_model_from_text(txt)
 
     def _page_text(self, pdf_path: str, page_index: Optional[int]) -> str:
         """Raw text layer of one page (for the deterministic equipment-block parse). '' if unavailable."""
@@ -1253,9 +1306,28 @@ class PlansetExtractor:
         warnings = []
         extraction_flags: list = []
 
-        # --- Step 1: Extract cover sheet (PV-1, always page 0) ---
-        cover_b64 = self._pdf_page_to_base64(pdf_path, 0, label="PV-1_cover")
+        # --- Step 1: Extract cover sheet (PV-1). Find the REAL PV-1 page by its title-block sheet
+        # number — the first page is sometimes a revision / transmittal letter, not PV-1 (user, Lee
+        # Byerly 2026-12-07). Fall back to page 0 when it can't be resolved. ---
+        cover_page_idx = self._find_cover_page(pdf_path)
+        if cover_page_idx is None:
+            cover_page_idx = 0
+        elif cover_page_idx != 0:
+            warnings.append(f"PV-1 cover found on page index {cover_page_idx}, not page 0 "
+                            f"(page 0 is likely a revision/transmittal letter)")
+        cover_b64 = self._pdf_page_to_base64(pdf_path, cover_page_idx, label="PV-1_cover")
         cover_data = await self._extract_cover_sheet(cover_b64)
+
+        # Module model fallback: some plansets carry the module only on PV-3/PV-9, not the cover. When
+        # the cover read is empty the module line (Solar row 10, etc.) was dropped entirely — recover the
+        # model from the planset TEXT LAYER (the count comes through fine via the array read) so the
+        # module is never missing (user, Lee Byerly 2026-12-07).
+        if not (cover_data.get("module_model") or "").strip():
+            _mm = self._module_model_from_plan_text(pdf_path)
+            if _mm:
+                cover_data["module_model"] = _mm
+                cover_data["module_model_source"] = "plan_text_fallback"
+                warnings.append(f"module model empty on cover; recovered from planset text: {_mm!r}")
 
         module_wattage = cover_data.get("module_wattage", 400)
 
